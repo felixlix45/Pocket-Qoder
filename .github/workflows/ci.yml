@@ -170,51 +170,50 @@ jobs:
           const fs = require('node:fs');
           const path = require('node:path');
           const buildDir = path.resolve('android-client/app/build');
-          const compilerRoots = [];
-          const findRoots = (dir) => {
-            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-              if (!entry.isDirectory()) continue;
-              const full = path.join(dir, entry.name);
-              if (entry.name === 'kotlin-classes' || entry.name === 'javac') compilerRoots.push(full);
-              else findRoots(full);
+          const excludedSegment = /unittest|androidtest|^test$|testfixtures|robo/i;
+          const visitedDirs = new Set();
+          const filesByReal = new Map();
+          const addFile = (file) => {
+            const rel = path.relative(buildDir, file).split(path.sep).join('/');
+            if (!rel.includes('/com/pocketqoder/')) return;
+            if (rel.split('/').slice(0, -1).some((s) => excludedSegment.test(s))) return;
+            filesByReal.set(fs.realpathSync(file), rel);
+          };
+          const collect = (dir) => {
+            let realDir;
+            try { realDir = fs.realpathSync(dir); } catch { return; }
+            if (visitedDirs.has(realDir)) return;
+            visitedDirs.add(realDir);
+            for (const entry of fs.readdirSync(realDir, { withFileTypes: true })) {
+              const full = path.join(realDir, entry.name);
+              let isDir = entry.isDirectory();
+              if (entry.isSymbolicLink()) { try { isDir = fs.statSync(full).isDirectory(); } catch { continue; } }
+              if (isDir) collect(full);
+              else if (entry.isFile() && entry.name.endsWith('.class')) addFile(full);
             }
           };
-          if (fs.existsSync(buildDir)) findRoots(buildDir);
-          const classes = [];
-          const collectClasses = (dir) => {
-            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-              const full = path.join(dir, entry.name);
-              if (entry.isDirectory()) collectClasses(full);
-              else if (entry.isFile() && entry.name.endsWith('.class')) classes.push(full);
-            }
-          };
-          for (const root of compilerRoots) {
-            for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-              if (!entry.isDirectory()) continue;
-              const lower = entry.name.toLowerCase();
-              if (lower.includes('unittest') || lower.includes('androidtest')) continue;
-              collectClasses(path.join(root, entry.name));
-            }
-          }
-          if (classes.length === 0) {
-            console.error('No main compiled .class files found under kotlin-classes/javac variant outputs');
+          if (fs.existsSync(buildDir)) collect(buildDir);
+          const classes = [...filesByReal.entries()].map(([real, rel]) => ({ real, rel }));
+          const variants = new Set(classes.flatMap((c) => c.rel.split('/').filter((s) => s === 'debug' || s === 'release')));
+          if (classes.length === 0 || !variants.has('debug') || !variants.has('release')) {
+            console.error('Expected main .class files for both debug and release, found variants: ' + [...variants].join(', ') + ' (' + classes.length + ' files)');
             process.exit(1);
           }
           const bad = [];
           for (const file of classes) {
-            const buf = fs.readFileSync(file);
+            const buf = fs.readFileSync(file.real);
             if (buf.length < 8 || buf.readUInt32BE(0) !== 0xcafebabe) {
-              bad.push(path.relative(buildDir, file) + ': invalid classfile magic');
+              bad.push(file.rel + ': invalid classfile magic');
               continue;
             }
             const major = buf.readUInt16BE(6);
-            if (major !== 61) bad.push(path.relative(buildDir, file) + ': major ' + major + ' != 61 (Java 17)');
+            if (major !== 61) bad.push(file.rel + ': major ' + major + ' != 61 (Java 17)');
           }
           if (bad.length > 0) {
             console.error('Non-Java-17 main bytecode found:\n' + bad.slice(0, 25).join('\n'));
             process.exit(1);
           }
-          console.log('Verified Java 17 bytecode (major 61) in ' + classes.length + ' main .class files');
+          console.log('Verified Java 17 bytecode (major 61) in ' + classes.length + ' deduplicated main .class files across debug and release');
           NODE
 
       - name: Remove ephemeral CI keystore
