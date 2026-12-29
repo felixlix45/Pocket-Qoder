@@ -1,0 +1,536 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing v* git tag on the remote to build and attach to a GitHub Release (never npm)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and stage verified release artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - name: Validate release tag
+        id: validate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+          PUSH_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$DISPATCH_TAG"
+          else
+            TAG="$PUSH_TAG"
+          fi
+          case "$TAG" in
+            v?*) ;;
+            *) echo "Tag must start with v and have a suffix" >&2; exit 1 ;;
+          esac
+          if [ "${#TAG}" -gt 200 ]; then
+            echo "Tag is too long" >&2
+            exit 1
+          fi
+          case "$TAG" in
+            *[!A-Za-z0-9._-]*) echo "Tag contains disallowed characters" >&2; exit 1 ;;
+            *..*|*.) echo "Tag contains .. or ends with a dot" >&2; exit 1 ;;
+          esac
+          git check-ref-format "refs/tags/$TAG"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout exact tag ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ steps.validate.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag commit matches HEAD and remote tag commit
+        id: commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --force origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          SHA="$(git rev-parse HEAD)"
+          TAG_SHA="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          if [ "$SHA" != "$TAG_SHA" ]; then
+            echo "Checked out HEAD ($SHA) does not match local tag commit ($TAG_SHA)" >&2
+            exit 1
+          fi
+          REMOTE_SHA="$(gh api "repos/${REPO}/commits/${RELEASE_TAG}" --jq '.sha')"
+          if [ "$SHA" != "$REMOTE_SHA" ]; then
+            echo "Local tag commit ($SHA) does not match remote tag commit ($REMOTE_SHA)" >&2
+            exit 1
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Check signing secret presence
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            value="${!name:-}"
+            if [ -z "${value//[[:space:]]/}" ]; then
+              echo "Required repository secret is missing or blank: ${name}" >&2
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Decode keystore and validate password and alias with keytool
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          # Runs after actions/setup-java (JDK 21) so keytool is guaranteed available.
+          umask 077
+          KS_FILE="$RUNNER_TEMP/pocket-qoder-release.keystore"
+          PART_FILE="${KS_FILE}.part"
+          trap 'rm -f "$PART_FILE"' EXIT
+          if ! printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$PART_FILE"; then
+            echo "Failed to base64-decode ANDROID_KEYSTORE_BASE64" >&2
+            exit 1
+          fi
+          if [ ! -s "$PART_FILE" ]; then
+            echo "Decoded keystore is empty" >&2
+            exit 1
+          fi
+          mv -f "$PART_FILE" "$KS_FILE"
+          chmod 600 "$KS_FILE"
+          if ! keytool -list -keystore "$KS_FILE" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" > /dev/null 2>&1; then
+            echo "Keystore password or alias validation failed via keytool -list" >&2
+            rm -f "$KS_FILE"
+            exit 1
+          fi
+          trap - EXIT
+          echo "ANDROID_KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@34200a0beec884c862797c4cb3a7f0a9a0ce5c28 # v6
+
+      - name: Install Android SDK packages
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "ANDROID_HOME is not set" >&2
+            exit 1
+          fi
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "sdkmanager not found at $SDKMANAGER" >&2
+            exit 1
+          fi
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null
+          set -o pipefail
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37.1"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22.x'
+          cache: npm
+          cache-dependency-path: bridge/package-lock.json
+
+      - name: Test, build, and pack bridge and run plugin tests
+        run: |
+          set -euo pipefail
+          npm ci --prefix bridge
+          npm run typecheck
+          npm run test:bridge
+          npm run test:plugin
+          # npm pack does not run prepublishOnly (that hook runs only on registry publish), so build explicitly first.
+          npm run build:bridge
+          node bridge/dist/cli.js --help
+          npm pack ./bridge --dry-run --ignore-scripts --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const info=JSON.parse(s);if(!Array.isArray(info)||info.length!==1)throw new Error("expected single pack entry");const p=info[0];if(p.name!=="pocket-qoder")throw new Error("unexpected package name: "+p.name);const files=(p.files||[]).map(f=>f.path);for(const req of ["package.json","LICENSE","dist/cli.js"]){if(!files.includes(req))throw new Error("missing packed file: "+req);}console.log("pack dry-run OK: "+p.name+"@"+p.version);});'
+          mkdir -p release-dist
+          npm pack ./bridge --pack-destination release-dist
+          shopt -s nullglob
+          tgzs=( release-dist/*.tgz )
+          if [ "${#tgzs[@]}" -ne 1 ]; then
+            echo "Expected exactly one .tgz in release-dist, found ${#tgzs[@]}" >&2
+            exit 1
+          fi
+          case "${tgzs[0]}" in
+            release-dist/pocket-qoder-monorepo-*) echo "Packed root monorepo instead of bridge" >&2; exit 1 ;;
+            release-dist/pocket-qoder-*.tgz) ;;
+            *) echo "Unexpected tarball name: ${tgzs[0]}" >&2; exit 1 ;;
+          esac
+
+      - name: Package plugin zip with plugin root at archive root
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const zlib = require('node:zlib');
+
+          const tag = process.env.RELEASE_TAG || '';
+          if (!/^v[A-Za-z0-9._-]+$/.test(tag)) {
+            console.error('Invalid RELEASE_TAG for plugin zip: ' + tag);
+            process.exit(1);
+          }
+
+          const SKIP_DIRS = new Set(['node_modules', '.git', '.idea', 'dist', 'build', '__pycache__']);
+          const SKIP_FILE_RE = /\.(pem|key|p12|pfx|keystore|jks|log|tgz|pyc|token)$/i;
+          const entries = [];
+
+          const walk = (dir) => {
+            for (const name of fs.readdirSync(dir).sort()) {
+              const full = path.join(dir, name);
+              const st = fs.lstatSync(full);
+              if (st.isSymbolicLink()) {
+                throw new Error('Refusing symlink in plugin directory: ' + full);
+              }
+              if (st.isDirectory()) {
+                if (SKIP_DIRS.has(name)) continue;
+                walk(full);
+              } else if (st.isFile()) {
+                if (name === '.env' || name.startsWith('.env.') || SKIP_FILE_RE.test(name) || name === 'local.properties') continue;
+                const rel = path.relative('plugin', full).split(path.sep).join('/');
+                entries.push({ name: rel, data: fs.readFileSync(full) });
+              }
+            }
+          };
+          walk('plugin');
+          entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+          const names = new Set(entries.map((e) => e.name));
+          for (const required of ['.qoder-plugin/plugin.json', 'hooks/hooks.json']) {
+            if (!names.has(required)) {
+              console.error('Missing required plugin archive entry: ' + required);
+              process.exit(1);
+            }
+          }
+
+          const crcTable = new Uint32Array(256);
+          for (let n = 0; n < 256; n++) {
+            let c = n;
+            for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+            crcTable[n] = c >>> 0;
+          }
+          const crc32 = (buf) => {
+            let c = 0xffffffff;
+            for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+            return (c ^ 0xffffffff) >>> 0;
+          };
+
+          const localParts = [];
+          const centralParts = [];
+          let offset = 0;
+
+          for (const entry of entries) {
+            const nameBuf = Buffer.from(entry.name, 'utf8');
+            const crc = crc32(entry.data);
+            const compressed = zlib.deflateRawSync(entry.data, { level: 9 });
+            const local = Buffer.alloc(30);
+            local.writeUInt32LE(0x04034b50, 0);
+            local.writeUInt16LE(20, 4);
+            local.writeUInt16LE(0x0800, 6);
+            local.writeUInt16LE(8, 8);
+            local.writeUInt16LE(0, 10);
+            local.writeUInt16LE(0x0021, 12);
+            local.writeUInt32LE(crc, 14);
+            local.writeUInt32LE(compressed.length, 18);
+            local.writeUInt32LE(entry.data.length, 22);
+            local.writeUInt16LE(nameBuf.length, 26);
+            local.writeUInt16LE(0, 28);
+            localParts.push(local, nameBuf, compressed);
+
+            const central = Buffer.alloc(46);
+            central.writeUInt32LE(0x02014b50, 0);
+            central.writeUInt16LE(0x0314, 4);
+            central.writeUInt16LE(20, 6);
+            central.writeUInt16LE(0x0800, 8);
+            central.writeUInt16LE(8, 10);
+            central.writeUInt16LE(0, 12);
+            central.writeUInt16LE(0x0021, 14);
+            central.writeUInt32LE(crc, 16);
+            central.writeUInt32LE(compressed.length, 20);
+            central.writeUInt32LE(entry.data.length, 24);
+            central.writeUInt16LE(nameBuf.length, 28);
+            central.writeUInt16LE(0, 30);
+            central.writeUInt16LE(0, 32);
+            central.writeUInt16LE(0, 34);
+            central.writeUInt16LE(0, 36);
+            central.writeUInt32LE((0o100644 << 16) >>> 0, 38);
+            central.writeUInt32LE(offset, 42);
+            centralParts.push(central, nameBuf);
+
+            offset += local.length + nameBuf.length + compressed.length;
+          }
+
+          const centralBuf = Buffer.concat(centralParts);
+          const eocd = Buffer.alloc(22);
+          eocd.writeUInt32LE(0x06054b50, 0);
+          eocd.writeUInt16LE(0, 4);
+          eocd.writeUInt16LE(0, 6);
+          eocd.writeUInt16LE(entries.length, 8);
+          eocd.writeUInt16LE(entries.length, 10);
+          eocd.writeUInt32LE(centralBuf.length, 12);
+          eocd.writeUInt32LE(offset, 16);
+          eocd.writeUInt16LE(0, 20);
+
+          const zipBuf = Buffer.concat([...localParts, centralBuf, eocd]);
+          fs.mkdirSync('release-dist', { recursive: true });
+          const outPath = path.join('release-dist', 'pocket-qoder-plugin-' + tag + '.zip');
+          fs.writeFileSync(outPath, zipBuf);
+
+          const readBack = fs.readFileSync(outPath);
+          let pos = 0;
+          for (let i = 0; i < entries.length; i++) {
+            if (readBack.readUInt32LE(pos) !== 0x04034b50) throw new Error('bad local header at ' + i);
+            const nameLen = readBack.readUInt16LE(pos + 26);
+            const extraLen = readBack.readUInt16LE(pos + 28);
+            const compSize = readBack.readUInt32LE(pos + 18);
+            const name = readBack.subarray(pos + 30, pos + 30 + nameLen).toString('utf8');
+            if (name !== entries[i].name) throw new Error('entry name mismatch');
+            const dataStart = pos + 30 + nameLen + extraLen;
+            const inflated = zlib.inflateRawSync(readBack.subarray(dataStart, dataStart + compSize));
+            if (Buffer.compare(inflated, entries[i].data) !== 0) throw new Error('entry data mismatch: ' + name);
+            pos = dataStart + compSize;
+          }
+          if (pos !== offset) throw new Error('archive offset mismatch');
+          console.log('Wrote ' + outPath + ' with ' + entries.length + ' entries');
+          NODE
+
+      - name: Assemble signed release APK, compile androidTest, run unit tests and lint
+        working-directory: android-client
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_PATH:-}" ] || [ ! -s "$ANDROID_KEYSTORE_PATH" ]; then
+            echo "Validated release keystore is missing at build time" >&2
+            exit 1
+          fi
+          chmod +x gradlew
+          bash ./gradlew assembleRelease assembleAndroidTest testDebugUnitTest testReleaseUnitTest lintDebug lintRelease --stacktrace
+
+      - name: Verify release APK signature and copy to release-dist
+        run: |
+          set -euo pipefail
+          APK="android-client/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "$APK" ]; then
+            echo "Expected signed release APK missing or empty: $APK" >&2
+            exit 1
+          fi
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER="$(ls -d "$SDK_DIR"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$APKSIGNER" ] || [ ! -f "$APKSIGNER" ]; then
+            echo "apksigner not found under $SDK_DIR/build-tools" >&2
+            exit 1
+          fi
+          VERIFY_OUT="$(bash "$APKSIGNER" verify --verbose --print-certs "$APK" 2>&1)" || {
+            printf '%s\n' "$VERIFY_OUT" >&2
+            exit 1
+          }
+          printf '%s\n' "$VERIFY_OUT"
+          if ! grep -qE '^Verified using v[0-9]+ .*: true$' <<< "$VERIFY_OUT"; then
+            echo "APK signature scheme verification did not report a verified signer" >&2
+            exit 1
+          fi
+          if grep -qi 'CN=Android Debug' <<< "$VERIFY_OUT"; then
+            echo "APK is signed with the Android debug certificate" >&2
+            exit 1
+          fi
+          mkdir -p release-dist
+          cp "$APK" "release-dist/pocket-qoder-${RELEASE_TAG}-universal.apk"
+
+      - name: Generate SHA256SUMS and verify exact four-file staging directory
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          apks=( release-dist/*.apk )
+          tgzs=( release-dist/*.tgz )
+          zips=( release-dist/*.zip )
+          if [ "${#apks[@]}" -ne 1 ] || [ "${#tgzs[@]}" -ne 1 ] || [ "${#zips[@]}" -ne 1 ]; then
+            echo "Expected 1 apk, 1 tgz, 1 zip in release-dist" >&2
+            exit 1
+          fi
+          if [ "${apks[0]}" != "release-dist/pocket-qoder-${RELEASE_TAG}-universal.apk" ]; then
+            echo "Unexpected APK filename: ${apks[0]}" >&2
+            exit 1
+          fi
+          if [ "${zips[0]}" != "release-dist/pocket-qoder-plugin-${RELEASE_TAG}.zip" ]; then
+            echo "Unexpected plugin zip filename: ${zips[0]}" >&2
+            exit 1
+          fi
+          case "${tgzs[0]}" in
+            release-dist/pocket-qoder-monorepo-*) echo "Monorepo tarball staged" >&2; exit 1 ;;
+            release-dist/pocket-qoder-*.tgz) ;;
+            *) echo "Unexpected tarball name: ${tgzs[0]}" >&2; exit 1 ;;
+          esac
+          (
+            cd release-dist
+            sha256sum "${apks[0]#release-dist/}" "${tgzs[0]#release-dist/}" "${zips[0]#release-dist/}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          entries=( release-dist/* )
+          if [ "${#entries[@]}" -ne 4 ]; then
+            echo "release-dist must contain exactly 4 files before upload" >&2
+            exit 1
+          fi
+          for f in "${entries[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "Non-regular entry in release-dist: $f" >&2
+              exit 1
+            fi
+          done
+
+      - name: Upload staged release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pocket-qoder-release
+          path: release-dist/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Remove decoded keystore
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/pocket-qoder-release.keystore" "$RUNNER_TEMP/pocket-qoder-release.keystore.part"
+
+  release:
+    name: Publish GitHub Release for verified tag commit
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download staged release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: pocket-qoder-release
+          path: release-dist
+
+      - name: Verify checksums and exact asset set
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          entries=( release-dist/* )
+          if [ "${#entries[@]}" -ne 4 ]; then
+            echo "Expected exactly 4 downloaded files, found ${#entries[@]}" >&2
+            exit 1
+          fi
+          for f in "${entries[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "Unexpected non-file entry in release-dist: $f" >&2
+              exit 1
+            fi
+          done
+          (cd release-dist && sha256sum -c SHA256SUMS.txt)
+          test -s "release-dist/pocket-qoder-${TAG}-universal.apk"
+          test -s "release-dist/pocket-qoder-plugin-${TAG}.zip"
+          tgzs=( release-dist/pocket-qoder-*.tgz )
+          if [ "${#tgzs[@]}" -ne 1 ] || [ ! -s "${tgzs[0]}" ]; then
+            echo "Expected exactly one non-empty bridge .tgz asset" >&2
+            exit 1
+          fi
+          case "${tgzs[0]}" in
+            release-dist/pocket-qoder-monorepo-*) echo "Monorepo tarball in assets" >&2; exit 1 ;;
+          esac
+
+      - name: Verify remote tag commit and upload or create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          BUILT_SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            v?*) ;;
+            *) echo "Invalid tag" >&2; exit 1 ;;
+          esac
+          case "$TAG" in
+            *[!A-Za-z0-9._-]*|*..*|*.) echo "Tag failed charset check" >&2; exit 1 ;;
+          esac
+          if ! [[ "$BUILT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "BUILT_SHA is not a 40-char lowercase hex commit" >&2
+            exit 1
+          fi
+          REMOTE_SHA="$(gh api "repos/${REPO}/commits/${TAG}" --jq '.sha')"
+          if [ "$REMOTE_SHA" != "$BUILT_SHA" ]; then
+            echo "Remote tag commit ($REMOTE_SHA) differs from built commit ($BUILT_SHA)" >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          tgzs=( release-dist/pocket-qoder-*.tgz )
+          if [ "${#tgzs[@]}" -ne 1 ]; then
+            echo "Expected one bridge tarball at publish time" >&2
+            exit 1
+          fi
+          artifacts=(
+            "release-dist/pocket-qoder-${TAG}-universal.apk"
+            "${tgzs[0]}"
+            "release-dist/pocket-qoder-plugin-${TAG}.zip"
+            "release-dist/SHA256SUMS.txt"
+          )
+          for a in "${artifacts[@]}"; do
+            if [ ! -s "$a" ]; then
+              echo "Missing or empty asset: $a" >&2
+              exit 1
+            fi
+          done
+          if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+            RELEASE_TAG_NAME="$(gh release view "$TAG" --repo "$REPO" --json tagName --jq '.tagName')"
+            if [ "$RELEASE_TAG_NAME" != "$TAG" ]; then
+              echo "Existing release tagName ($RELEASE_TAG_NAME) does not match TAG ($TAG)" >&2
+              exit 1
+            fi
+            REMOTE_SHA_AFTER="$(gh api "repos/${REPO}/commits/${TAG}" --jq '.sha')"
+            if [ "$REMOTE_SHA_AFTER" != "$BUILT_SHA" ]; then
+              echo "Remote tag moved before upload ($REMOTE_SHA_AFTER != $BUILT_SHA)" >&2
+              exit 1
+            fi
+            gh release upload "$TAG" "${artifacts[@]}" --clobber --repo "$REPO"
+          else
+            # --verify-tag ties the new GitHub Release to the existing verified tag ref.
+            gh release create "$TAG" "${artifacts[@]}" --repo "$REPO" --title "Pocket Qoder $TAG" --generate-notes --verify-tag
+          fi

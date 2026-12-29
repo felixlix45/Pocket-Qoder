@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Arbitrary user-supplied LAN IPs cannot be enumerated in domain-config; allow cleartext ws:// on LAN.
+         TLS (wss://) anchors trust strictly to system CAs (never user-installed or trust-all managers). -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

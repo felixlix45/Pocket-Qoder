@@ -1,0 +1,29 @@
+# Default to LF in working tree and index for text files (prevents CRLF breaking shell scripts/YAML on Linux CI)
+* text=auto eol=lf
+
+# Unix scripts and Gradle wrapper launcher must always keep LF line endings
+**/gradlew text eol=lf
+*.sh text eol=lf
+
+# Windows batch scripts must keep CRLF line endings
+**/gradlew.bat text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary files
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.ico binary
+*.jar binary
+*.keystore binary
+*.jks binary
+*.apk binary
+*.aab binary
+*.zip binary
+*.tgz binary
+*.ttf binary
+*.otf binary

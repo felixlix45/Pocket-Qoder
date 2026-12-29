@@ -1,0 +1,13 @@
+{
+  "name": "pocket-qoder",
+  "version": "0.1.0",
+  "displayName": "Pocket Qoder",
+  "description": "Connects Qoder CLI to a local Pocket Qoder bridge for ambient Android desk-pet telemetry and tactile approval prompts.",
+  "keywords": [
+    "hooks",
+    "approvals",
+    "android",
+    "observability"
+  ],
+  "hooks": "./hooks/hooks.json"
+}

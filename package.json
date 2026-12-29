@@ -1,0 +1,34 @@
+{
+  "name": "pocket-qoder-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Monorepo task runner for Pocket Qoder (bridge package, Qoder CLI plugin, and Android companion).",
+  "license": "MIT",
+  "homepage": "https://github.com/felixlix45/Pocket-Qoder",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/felixlix45/Pocket-Qoder.git"
+  },
+  "bugs": {
+    "url": "https://github.com/felixlix45/Pocket-Qoder/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "npm run build:bridge",
+    "build:bridge": "npm --prefix bridge run build",
+    "typecheck": "npm run typecheck:bridge",
+    "typecheck:bridge": "npm --prefix bridge run typecheck",
+    "test": "npm run test:bridge && npm run test:plugin",
+    "test:bridge": "npm --prefix bridge run test",
+    "test:plugin": "node --test plugin/test/*.mjs",
+    "start": "node bridge/dist/cli.js",
+    "mock": "node bridge/dist/cli.js --mock",
+    "android:assembleDebug": "node -e \"const{spawnSync}=require('node:child_process');const r=spawnSync(process.platform==='win32'?'gradlew.bat':'./gradlew',process.argv.slice(1),{cwd:'android-client',stdio:'inherit',shell:process.platform==='win32'});process.exit(r.status===null?1:r.status)\" assembleDebug",
+    "android:testDebugUnitTest": "node -e \"const{spawnSync}=require('node:child_process');const r=spawnSync(process.platform==='win32'?'gradlew.bat':'./gradlew',process.argv.slice(1),{cwd:'android-client',stdio:'inherit',shell:process.platform==='win32'});process.exit(r.status===null?1:r.status)\" testDebugUnitTest",
+    "android:lintDebug": "node -e \"const{spawnSync}=require('node:child_process');const r=spawnSync(process.platform==='win32'?'gradlew.bat':'./gradlew',process.argv.slice(1),{cwd:'android-client',stdio:'inherit',shell:process.platform==='win32'});process.exit(r.status===null?1:r.status)\" lintDebug",
+    "android:assembleRelease": "node -e \"const{spawnSync}=require('node:child_process');const r=spawnSync(process.platform==='win32'?'gradlew.bat':'./gradlew',process.argv.slice(1),{cwd:'android-client',stdio:'inherit',shell:process.platform==='win32'});process.exit(r.status===null?1:r.status)\" assembleRelease",
+    "android:check": "node -e \"const{spawnSync}=require('node:child_process');const r=spawnSync(process.platform==='win32'?'gradlew.bat':'./gradlew',process.argv.slice(1),{cwd:'android-client',stdio:'inherit',shell:process.platform==='win32'});process.exit(r.status===null?1:r.status)\" assembleDebug testDebugUnitTest lintDebug"
+  }
+}

@@ -1,0 +1,224 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bridge-and-plugin:
+    name: Bridge and plugin (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['20.x', '22.x']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+          cache-dependency-path: bridge/package-lock.json
+
+      - name: Install bridge dependencies
+        run: |
+          set -euo pipefail
+          npm ci --prefix bridge
+
+      - name: Typecheck and build bridge
+        run: |
+          set -euo pipefail
+          npm run typecheck
+          npm run build:bridge
+
+      - name: Run bridge and plugin tests
+        run: |
+          set -euo pipefail
+          npm run test:bridge
+          npm run test:plugin
+
+      - name: Verify CLI help and package dry-run contents
+        run: |
+          set -euo pipefail
+          node bridge/dist/cli.js --help
+          npm pack ./bridge --dry-run --ignore-scripts --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const info=JSON.parse(s);if(!Array.isArray(info)||info.length!==1)throw new Error("expected single pack entry");const p=info[0];if(p.name!=="pocket-qoder")throw new Error("unexpected package name: "+p.name);const files=(p.files||[]).map(f=>f.path);for(const req of ["package.json","LICENSE","dist/cli.js"]){if(!files.includes(req))throw new Error("missing packed file: "+req);}console.log("pack dry-run OK: "+p.name+"@"+p.version+" ("+files.length+" files)");});'
+
+  android:
+    name: Android build, unit tests, lint, androidTest compile, and bytecode 17
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Node.js for bytecode check
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22.x'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@34200a0beec884c862797c4cb3a7f0a9a0ce5c28 # v6
+
+      - name: Install Android SDK packages
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "ANDROID_HOME is not set" >&2
+            exit 1
+          fi
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "sdkmanager not found at $SDKMANAGER" >&2
+            exit 1
+          fi
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null
+          set -o pipefail
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37.1"
+
+      - name: Generate ephemeral CI-only keystore
+        run: |
+          set -euo pipefail
+          # Ephemeral CI-only key for signed-release build verification; not production signing and never uploaded or shipped.
+          KS_FILE="$RUNNER_TEMP/pocket-qoder-ci-ephemeral.jks"
+          STORE_PW="$(openssl rand -hex 16)"
+          KEY_PW="$(openssl rand -hex 16)"
+          keytool -genkeypair -noprompt \
+            -keystore "$KS_FILE" \
+            -storetype JKS \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 2 \
+            -alias ci-ephemeral \
+            -storepass "$STORE_PW" \
+            -keypass "$KEY_PW" \
+            -dname "CN=Pocket Qoder CI Ephemeral,OU=CI,O=Pocket Qoder,C=US"
+          chmod 600 "$KS_FILE"
+          echo "::add-mask::${STORE_PW}"
+          echo "::add-mask::${KEY_PW}"
+          {
+            echo "ANDROID_KEYSTORE_PATH=$KS_FILE"
+            echo "ANDROID_KEYSTORE_PASSWORD=$STORE_PW"
+            echo "ANDROID_KEY_ALIAS=ci-ephemeral"
+            echo "ANDROID_KEY_PASSWORD=$KEY_PW"
+          } >> "$GITHUB_ENV"
+
+      - name: Assemble debug, release, androidTest, run unit tests and lint
+        working-directory: android-client
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          bash ./gradlew assembleDebug assembleRelease assembleAndroidTest testDebugUnitTest testReleaseUnitTest lintDebug lintRelease --stacktrace
+
+      - name: Verify release APK signature
+        run: |
+          set -euo pipefail
+          APK="android-client/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "$APK" ]; then
+            echo "Expected signed release APK missing or empty: $APK" >&2
+            exit 1
+          fi
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER="$(ls -d "$SDK_DIR"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$APKSIGNER" ] || [ ! -f "$APKSIGNER" ]; then
+            echo "apksigner not found under $SDK_DIR/build-tools" >&2
+            exit 1
+          fi
+          VERIFY_OUT="$(bash "$APKSIGNER" verify --verbose --print-certs "$APK" 2>&1)" || {
+            printf '%s\n' "$VERIFY_OUT" >&2
+            exit 1
+          }
+          printf '%s\n' "$VERIFY_OUT"
+          if ! grep -qE '^Verified using v[0-9]+ .*: true$' <<< "$VERIFY_OUT"; then
+            echo "APK signature scheme verification did not report a verified signer" >&2
+            exit 1
+          fi
+          if grep -qi 'CN=Android Debug' <<< "$VERIFY_OUT"; then
+            echo "APK is signed with the Android debug certificate" >&2
+            exit 1
+          fi
+
+      - name: Verify main bytecode is Java 17 (major 61)
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const buildDir = path.resolve('android-client/app/build');
+          const compilerRoots = [];
+          const findRoots = (dir) => {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (!entry.isDirectory()) continue;
+              const full = path.join(dir, entry.name);
+              if (entry.name === 'kotlin-classes' || entry.name === 'javac') compilerRoots.push(full);
+              else findRoots(full);
+            }
+          };
+          if (fs.existsSync(buildDir)) findRoots(buildDir);
+          const classes = [];
+          const collectClasses = (dir) => {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) collectClasses(full);
+              else if (entry.isFile() && entry.name.endsWith('.class')) classes.push(full);
+            }
+          };
+          for (const root of compilerRoots) {
+            for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+              if (!entry.isDirectory()) continue;
+              const lower = entry.name.toLowerCase();
+              if (lower.includes('unittest') || lower.includes('androidtest')) continue;
+              collectClasses(path.join(root, entry.name));
+            }
+          }
+          if (classes.length === 0) {
+            console.error('No main compiled .class files found under kotlin-classes/javac variant outputs');
+            process.exit(1);
+          }
+          const bad = [];
+          for (const file of classes) {
+            const buf = fs.readFileSync(file);
+            if (buf.length < 8 || buf.readUInt32BE(0) !== 0xcafebabe) {
+              bad.push(path.relative(buildDir, file) + ': invalid classfile magic');
+              continue;
+            }
+            const major = buf.readUInt16BE(6);
+            if (major !== 61) bad.push(path.relative(buildDir, file) + ': major ' + major + ' != 61 (Java 17)');
+          }
+          if (bad.length > 0) {
+            console.error('Non-Java-17 main bytecode found:\n' + bad.slice(0, 25).join('\n'));
+            process.exit(1);
+          }
+          console.log('Verified Java 17 bytecode (major 61) in ' + classes.length + ' main .class files');
+          NODE
+
+      - name: Remove ephemeral CI keystore
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/pocket-qoder-ci-ephemeral.jks"
