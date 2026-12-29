@@ -8,13 +8,17 @@ Full documentation, Android APK downloads, and the Qoder CLI plugin live in the 
 
 Requires **Node.js >= 20** and Qoder CLI with the companion `plugin/` directory from the repository or GitHub Release zip.
 
-```bash
-# Run without global install:
-npx -y pocket-qoder
+Install from the GitHub Release bridge tarball (or from source in this repo). The package is not yet published to the npm registry, so `npx pocket-qoder` / `npm install -g pocket-qoder` from npm will not resolve until npm publication is completed.
 
-# Or install globally:
-npm install -g pocket-qoder
+```bash
+# Install bridge globally from GitHub Release .tgz:
+npm install -g https://github.com/felixlix45/Pocket-Qoder/releases/download/v0.1.0/pocket-qoder-0.1.0.tgz
 pocket-qoder
+
+# Or run from source (monorepo root):
+npm ci --prefix bridge
+npm run build:bridge
+npm start
 ```
 
 At startup the bridge prints:
