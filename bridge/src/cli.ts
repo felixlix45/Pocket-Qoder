@@ -27,6 +27,7 @@ export interface CliArgs {
   approvalTimeoutMs: number;
   cwd?: string;
   authMode?: AuthMode;
+  model?: string;
 }
 
 export const HELP_TEXT = `pocket-qoder — Pocket Qoder desk companion bridge
@@ -44,6 +45,7 @@ Options:
   --approval-timeout <sec>  Approval timeout in seconds, > 0 and < 600 (default: 120; CLI hook timeout is 600s)
   --cwd <dir>               Working directory for "run <prompt>" (default: current directory)
   --auth-mode <mode>        Auth mode for "run": auto, token, or local (default: auto)
+  --model <name>            Model override for "run" (default: runtime/account default model)
   -h, --help                Show this help
 
 Prompt delimiter:
@@ -189,6 +191,13 @@ export function parseCliArgs(argv: string[]): CliArgs {
         result.authMode = value;
         break;
       }
+      case '--model': {
+        const value = readFlagValue(argv, i, '--model');
+        if (!token.includes('=')) i++;
+        if (!value.trim()) throw new Error(`--model requires a non-empty model name (got "${value}")`);
+        result.model = value.trim();
+        break;
+      }
       default:
         throw new Error(`Unknown argument "${token}". Run pocket-qoder --help for usage.`);
     }
@@ -214,7 +223,7 @@ export type RunSdkStatus = 'SUCCESS' | 'ERROR';
 type RunSdkFunction = (
   service: BridgeService,
   prompt: string,
-  options: { cwd: string; authMode?: AuthMode },
+  options: { cwd: string; authMode?: AuthMode; model?: string },
 ) => Promise<RunSdkStatus>;
 
 function printSetupInstructions(service: BridgeService): void {
@@ -306,6 +315,7 @@ export async function main(
   try {
     if (args.run) {
       let runSdk = deps.runSdk;
+      let shutdownRuntime: (() => Promise<unknown>) | undefined;
       if (!runSdk) {
         let mod: Record<string, unknown>;
         try {
@@ -329,12 +339,16 @@ export async function main(
           return 1;
         }
         runSdk = mod.runSdk as RunSdkFunction;
+        if (typeof mod.shutdownSdkRuntime === 'function') {
+          shutdownRuntime = mod.shutdownSdkRuntime as () => Promise<unknown>;
+        }
       }
 
       try {
         const status = await runSdk(service, args.prompt ?? '', {
           cwd: args.cwd ?? process.cwd(),
           ...(args.authMode !== undefined ? { authMode: args.authMode } : {}),
+          ...(args.model !== undefined ? { model: args.model } : {}),
         });
         await service.close().catch(() => undefined);
         return status === 'SUCCESS' ? 0 : 1;
@@ -344,6 +358,16 @@ export async function main(
         );
         await service.close().catch(() => undefined);
         return 1;
+      } finally {
+        if (shutdownRuntime) {
+          await Promise.race([
+            shutdownRuntime().catch(() => undefined),
+            new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, 5000);
+              timer.unref();
+            }),
+          ]);
+        }
       }
     }
 

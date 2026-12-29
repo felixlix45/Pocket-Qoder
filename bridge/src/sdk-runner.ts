@@ -4,6 +4,7 @@ import {
   accessTokenFromEnv,
   qodercliAuth,
   query,
+  shutdownDaemon,
   type AuthOptions,
   type CanUseTool,
   type Options,
@@ -20,6 +21,11 @@ export type AuthMode = 'auto' | 'token' | 'local';
 export interface RunSdkOptions {
   cwd?: string;
   authMode?: AuthMode;
+  model?: string;
+}
+
+export async function shutdownSdkRuntime(): Promise<void> {
+  await shutdownDaemon();
 }
 
 export interface SdkQueryLike {
@@ -717,6 +723,9 @@ export async function runSdk(
     };
     if (typeof options.cwd === 'string' && options.cwd.trim().length > 0) {
       queryOptions.cwd = options.cwd;
+    }
+    if (typeof options.model === 'string' && options.model.trim().length > 0) {
+      queryOptions.model = options.model.trim();
     }
 
     if (!queryAbortController.signal.aborted) {

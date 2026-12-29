@@ -104,6 +104,13 @@ test('parseCliArgs parses flags before/after run, quoted --flag prompts, -- deli
   assert.throws(() => parseCliArgs(['run', 'x', '--cwd', '--auth-mode', 'local']), /Flag --cwd requires a value/);
 
   assert.throws(() => parseCliArgs(['run', 'hi', '--unknown-flag']), /Unknown argument/);
+
+  assert.equal(parseCliArgs(['--model', 'Kimi-K3.2-Flash', 'run', 'task']).model, 'Kimi-K3.2-Flash');
+  assert.equal(parseCliArgs(['run', 'task', '--model=Kimi-K3.2-Flash']).model, 'Kimi-K3.2-Flash');
+  assert.equal(parseCliArgs(['run', '--', '--model', 'literal']).prompt, '--model literal');
+  assert.throws(() => parseCliArgs(['run', 'x', '--model']), /requires a value/);
+  assert.throws(() => parseCliArgs(['run', 'x', '--model=']), /requires a value/);
+  assert.throws(() => parseCliArgs(['run', 'x', '--model', '  ']), /non-empty model name/);
   assert.throws(() => parseCliArgs(['--unknown-flag', 'run', 'hi']), /Unknown argument/);
   assert.throws(() => parseCliArgs(['stray', 'run', 'hi']), /Unknown argument/);
   assert.throws(() => parseCliArgs(['--', 'run', 'hi']), /Unknown argument/);
@@ -708,4 +715,21 @@ test('CLI --mock mode child process reaches APPROVAL_NEEDED and approves via WS 
   await closed;
   child.kill('SIGKILL');
   await new Promise<void>((resolve) => child.on('close', () => resolve()));
+});
+
+test('main run forwards --model to runSdk options', async (t) => {
+  let seenModel: string | undefined;
+  await runQuiet(async () => {
+    const code = await main(
+      ['--model', 'Kimi-K3.2-Flash', '--ports', '0,0', '--host', '127.0.0.1', 'run', 'summarize'],
+      {
+        runSdk: async (_service, _prompt, options) => {
+          seenModel = options.model;
+          return 'SUCCESS';
+        },
+      },
+    );
+    assert.equal(code, 0);
+  });
+  assert.equal(seenModel, 'Kimi-K3.2-Flash');
 });

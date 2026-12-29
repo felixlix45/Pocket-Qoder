@@ -1579,3 +1579,21 @@ test('PostToolUseFailure hook and permission_denied stream emit redacted ERROR o
     assert.equal(fakeQuery.closeCalls, 1);
   });
 });
+
+test('runSdk forwards non-blank model option to queryOptions and omits absent/blank model', async () => {
+  const qModel = new FakeQuery();
+  qModel.push(initMsg('m-1'));
+  qModel.push(resultSuccess('m-1', 50));
+  qModel.end();
+  const fbModel = makeFakeBridge();
+  assert.equal(await runSdk(fbModel.service, 'hi', { model: '  Kimi-K3.2-Flash  ' }, queryDeps(qModel)), 'SUCCESS');
+  assert.equal(qModel.options?.model, 'Kimi-K3.2-Flash');
+
+  const qDefault = new FakeQuery();
+  qDefault.push(initMsg('m-2'));
+  qDefault.push(resultSuccess('m-2', 50));
+  qDefault.end();
+  const fbDefault = makeFakeBridge();
+  assert.equal(await runSdk(fbDefault.service, 'hi', { model: '   ' }, queryDeps(qDefault)), 'SUCCESS');
+  assert.equal(qDefault.options && 'model' in qDefault.options, false);
+});
